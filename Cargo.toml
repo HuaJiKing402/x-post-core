@@ -1,0 +1,46 @@
+[package]
+name = "x-post-core"
+version = "0.1.0"
+edition = "2024"
+
+# lib 名沿用 xarch：两端现有 `use xarch::...` 不用改，
+# 换的只是 Cargo.toml 里的 package 指向（从 x-posts-manager 改到这里）。
+[lib]
+name = "xarch"
+path = "src/lib.rs"
+
+# 纯业务核心：索引、队列、抓图、归档、配置、抓取。
+# 这里不认识 HTTP 框架，也不认识窗口系统——web 版和原生版都只依赖这一层。
+[dependencies]
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+chrono = "0.4.45"
+crc32fast = "1.5"
+dirs = "7.0.0"
+flate2 = "1.1"
+hmac = "0.12"
+rand = "0.9"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10"
+tokio = { version = "1.54.1", features = ["full"] }
+zeroize = "1.8"
+
+# 桌面用系统 TLS（Windows 走 schannel）。
+[target.'cfg(not(target_os = "android"))'.dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "stream"] }
+
+# Android 上没有 OpenSSL dev 包，native-tls 会拉起 openssl-sys 直接编不过；
+# 换成 rustls + ring（纯 Rust，交叉编译不需要额外 C 库）。
+[target.'cfg(target_os = "android")'.dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+jni = { version = "0.21", default-features = false }
+
+[profile.release]
+lto = "fat"
+strip = true
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
