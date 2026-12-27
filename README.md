@@ -3,12 +3,24 @@
 x-archive 的纯业务核心：**不认识 HTTP 框架，也不认识窗口系统**。
 
 lib 名是 `xarch`（两端源码都写 `use xarch::...`），package 名是 `x-post-core`。
-两个前端通过路径依赖引用这一层：
+已发布到 [crates.io](https://crates.io/crates/x-post-core)，两个前端通过版本依赖引用这一层：
+
+```toml
+# Cargo.toml — lib 名是 xarch，所以源码里 use xarch::...
+xarch = { package = "x-post-core", version = "0.1" }
+```
 
 ```
 x-post-core (crate "xarch")
    ├── x-posts-manager  ← Web 版：axum + 内嵌 Vue
    └── x-archive-native ← 原生版：egui 窗口（Windows / Android）
+```
+
+本地同时改核心库和前端时，可在前端仓库的 `.cargo/config.toml`（不入库）里加：
+
+```toml
+[patch.crates-io]
+x-post-core = { path = "../x-post-core" }
 ```
 
 ## 模块

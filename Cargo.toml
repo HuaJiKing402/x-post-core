@@ -2,6 +2,12 @@
 name = "x-post-core"
 version = "0.1.0"
 edition = "2024"
+description = "x-archive 纯业务核心库：帖子模型、索引存储、下载队列、缩略图、xarc 归档与统一展示判定"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/HuaJiKing402/x-post-core"
+readme = "README.md"
+keywords = ["archive", "x", "index", "download-queue"]
+categories = ["data-structures"]
 
 # lib 名沿用 xarch：两端现有 `use xarch::...` 不用改，
 # 换的只是 Cargo.toml 里的 package 指向（从 x-posts-manager 改到这里）。
