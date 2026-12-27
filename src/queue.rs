@@ -22,8 +22,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, RwLock};
 
-pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
-
 /// 同时处理多少条帖子（每条帖子内部的文件是顺序下载的）
 const WORKERS: usize = 3;
 /// 单个文件最多尝试次数
@@ -393,7 +391,6 @@ async fn save_cover(client: &reqwest::Client, media: &Media, dir: &Path, id: &st
     }
     let Ok(resp) = client
         .get(&media.thumb)
-        .header("User-Agent", UA)
         .header("Referer", "https://x.com/")
         .timeout(Duration::from_secs(30))
         .send()
@@ -443,7 +440,6 @@ async fn fetch_file(
         let have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         let mut req = client
             .get(url)
-            .header("User-Agent", UA)
             .header("Referer", "https://x.com/");
         if have > 0 {
             req = req.header("Range", format!("bytes={have}-"));

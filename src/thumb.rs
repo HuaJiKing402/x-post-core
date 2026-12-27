@@ -20,7 +20,6 @@ use crate::App;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
 /// 取不到的预览图多久内不再重试
 const MISS_TTL: Duration = Duration::from_secs(12 * 3600);
 
@@ -171,7 +170,6 @@ fn read_local(candidates: &[(PathBuf, Source)]) -> Option<Thumb> {
 async fn fetch_remote(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     let resp = client
         .get(url)
-        .header("User-Agent", UA)
         .header("Referer", "https://x.com/")
         .timeout(Duration::from_secs(20))
         .send()
@@ -203,7 +201,7 @@ async fn extract_frame(input: &str, out: &Path, remote: bool) -> bool {
         let mut cmd = tokio::process::Command::new(&bin);
         cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
         if remote {
-            cmd.args(["-user_agent", UA])
+            cmd.args(["-user_agent", crate::UA])
                 .args(["-headers", "Referer: https://x.com/\r\n"]);
         }
         cmd.args(["-ss", ts, "-i", input, "-frames:v", "1"])

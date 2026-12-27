@@ -37,6 +37,10 @@ use store::Store;
 #[cfg(not(target_family = "wasm"))]
 use tokio::sync::{RwLock, Semaphore};
 
+/// 访问外网统一使用的 User-Agent，全库唯一一份。
+///
+/// [`build_client`] 已把它设成客户端默认值，业务请求不要再逐个加 `User-Agent` 头；
+/// 绕开 reqwest 的场合（例如 ffmpeg 抽帧）直接引用这个常量。
 pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
 
 /// 两个前端共用的运行时状态。字段都是线程安全的句柄，克隆 `Arc<App>` 即可共享。
