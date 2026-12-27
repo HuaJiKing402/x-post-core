@@ -8,13 +8,19 @@
 //! 改业务规则请只改这里，两个前端都不该出现业务判断。
 //! lib 名沿用 `xarch`，所以两端的源码都写 `use xarch::...`。
 
-pub mod config;
 pub mod model;
+#[cfg(not(target_family = "wasm"))]
+pub mod config;
+#[cfg(not(target_family = "wasm"))]
 pub mod queue;
+#[cfg(not(target_family = "wasm"))]
 pub mod store;
+#[cfg(not(target_family = "wasm"))]
 pub mod thumb;
+#[cfg(not(target_family = "wasm"))]
 pub mod util;
 pub mod archive;
+#[cfg(not(target_family = "wasm"))]
 pub mod xapi;
 pub mod view;
 
@@ -22,14 +28,22 @@ pub mod view;
 #[cfg(target_os = "android")]
 pub mod android_thumb;
 
+#[cfg(not(target_family = "wasm"))]
 use std::path::PathBuf;
+#[cfg(not(target_family = "wasm"))]
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_family = "wasm"))]
 use store::Store;
+#[cfg(not(target_family = "wasm"))]
 use tokio::sync::{RwLock, Semaphore};
 
 pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
 
 /// 两个前端共用的运行时状态。字段都是线程安全的句柄，克隆 `Arc<App>` 即可共享。
+///
+/// WASM（浏览器）端没有文件系统/线程运行时，只暴露 `model` / `archive` / `view`
+/// 三个纯逻辑模块，不构建 `App`。
+#[cfg(not(target_family = "wasm"))]
 pub struct App {
     pub store: Arc<RwLock<Store>>,
     pub queue: Arc<queue::Queue>,
@@ -40,6 +54,7 @@ pub struct App {
     pub thumb_sem: Arc<Semaphore>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl App {
     /// 按当前配置打开存档目录并装配运行时。
     ///
@@ -71,6 +86,7 @@ impl App {
 /// 旧实现给了一个 600 秒的「总超时」：一个几百 MB 的视频在慢网络下必然下不完，
 /// 而且每次都是下到一半被掐掉。改成只限制「建立连接」和「两次收到数据之间的间隔」：
 /// 连接卡死会被发现，正常的大文件传输不会被打断。
+#[cfg(not(target_family = "wasm"))]
 pub fn build_client() -> reqwest::Client {
     // Android 上 reqwest 用的是「不绑定 provider」的 rustls 版本，
     // 必须先装一个默认 provider（ring），否则第一次 TLS 握手会 panic。

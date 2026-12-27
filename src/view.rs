@@ -113,11 +113,11 @@ pub enum JobState {
 impl JobState {
     pub fn of(status: &str) -> Self {
         match status {
-            crate::queue::RUNNING => Self::Running,
-            crate::queue::QUEUED => Self::Queued,
-            crate::queue::PARTIAL => Self::Partial,
-            crate::queue::ERROR => Self::Error,
-            crate::queue::CANCELLED => Self::Cancelled,
+            "running" => Self::Running,
+            "queued" => Self::Queued,
+            "partial" => Self::Partial,
+            "error" => Self::Error,
+            "cancelled" => Self::Cancelled,
             _ => Self::Unknown,
         }
     }

@@ -16,18 +16,22 @@ argon2 = "0.5"
 chacha20poly1305 = "0.10"
 chrono = "0.4.45"
 crc32fast = "1.5"
-dirs = "7.0.0"
 flate2 = "1.1"
 hmac = "0.12"
 rand = "0.9"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10"
-tokio = { version = "1.54.1", features = ["full"] }
 zeroize = "1.8"
 
+# 桌面 / Android 运行时（索引、队列、抓图、配置、HTTP）。WASM 端不编译这些模块，
+# 只保留 model / archive / view 三个纯逻辑模块，因此这些依赖按目标平台拆分。
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+dirs = "7.0.0"
+tokio = { version = "1.54.1", features = ["full"] }
+
 # 桌面用系统 TLS（Windows 走 schannel）。
-[target.'cfg(not(target_os = "android"))'.dependencies]
+[target.'cfg(all(not(target_os = "android"), not(target_family = "wasm")))'.dependencies]
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "stream"] }
 
 # Android 上没有 OpenSSL dev 包，native-tls 会拉起 openssl-sys 直接编不过；
@@ -37,6 +41,12 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 jni = { version = "0.21", default-features = false }
+
+# WASM：归档加密用到的随机数需要浏览器后端（getrandom 0.2 走 js，0.3 走 wasm_js）。
+# 0.3 还需要在构建时传 `--cfg getrandom_backend="wasm_js"`。
+[target.'cfg(target_family = "wasm")'.dependencies]
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 
 [profile.release]
 lto = "fat"
