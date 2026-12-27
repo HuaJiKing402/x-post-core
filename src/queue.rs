@@ -13,7 +13,7 @@ use crate::model::{Media, Post};
 use crate::store::Store;
 use crate::util;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use tokio::io::AsyncWriteExt;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,11 @@ const WORKERS: usize = 3;
 const MAX_ATTEMPTS: u32 = 3;
 /// 失败原因最长保留多少字符（界面提示用）
 const MAX_ERROR_LEN: usize = 400;
+/// 任务表里最多保留多少条已完成（DONE）记录。
+///
+/// 完成的任务对界面已无意义（`open_jobs` 本来就把 done 过滤掉），长期运行不能随历史帖子数
+/// 无限增长；留一小段窗口，是为了「刚结束」的轮询还能通过 `status_of` 读到 "done"。
+const KEEP_DONE: usize = 64;
 /// 重试退避的基数（毫秒），每次翻倍；测试里调小
 static BACKOFF_MS: AtomicU64 = AtomicU64::new(600);
 
@@ -51,8 +56,16 @@ pub struct Job {
     pub error: String,
 }
 
+/// 任务表。`map` 是当前所有任务，`done` 记录最近完成的 id，用来裁剪 `map`。
+#[derive(Default)]
+struct Jobs {
+    map: HashMap<String, Job>,
+    /// 按完成先后排列的 DONE 任务 id；超过 [`KEEP_DONE`] 时把最老的从 `map` 剔除
+    done: VecDeque<String>,
+}
+
 pub struct Queue {
-    jobs: Mutex<HashMap<String, Job>>,
+    jobs: Mutex<Jobs>,
     tx: mpsc::UnboundedSender<String>,
 }
 
@@ -91,7 +104,7 @@ impl Queue {
         let (tx, rx) = mpsc::unbounded_channel::<String>();
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
         let queue = Arc::new(Queue {
-            jobs: Mutex::new(HashMap::new()),
+            jobs: Mutex::new(Jobs::default()),
             tx,
         });
         for _ in 0..WORKERS {
@@ -118,27 +131,49 @@ impl Queue {
     }
 
     fn set(&self, job: Job) {
-        lock(&self.jobs).insert(job.post_id.clone(), job);
+        lock(&self.jobs).map.insert(job.post_id.clone(), job);
     }
 
     fn patch(&self, id: &str, f: impl FnOnce(&mut Job)) {
         let mut jobs = lock(&self.jobs);
-        if let Some(j) = jobs.get_mut(id) {
+        if let Some(j) = jobs.map.get_mut(id) {
             f(j);
         }
     }
 
+    /// 写入终态。DONE 会记进完成队列，并把超出 [`KEEP_DONE`] 窗口的老记录从 `map` 剔除。
+    fn settle(&self, id: &str, status: &str, error: &str) {
+        let mut jobs = lock(&self.jobs);
+        {
+            let Some(j) = jobs.map.get_mut(id) else { return };
+            j.status = status.into();
+            j.error = error.into();
+        }
+        if status != DONE {
+            return;
+        }
+        jobs.done.push_back(id.to_string());
+        while jobs.done.len() > KEEP_DONE {
+            let Some(old) = jobs.done.pop_front() else { break };
+            // 同一条帖子完成后可能被重新入队过：只有状态仍是 DONE 的才删得掉
+            if jobs.map.get(&old).is_some_and(|j| j.status == DONE) {
+                jobs.map.remove(&old);
+            }
+        }
+    }
+
+    /// 查询任务状态。已完成的任务只在完成后的窗口内保留，被裁掉之后再查返回 `None`。
     pub fn status_of(&self, id: &str) -> Option<String> {
-        lock(&self.jobs).get(id).map(|j| j.status.clone())
+        lock(&self.jobs).map.get(id).map(|j| j.status.clone())
     }
 
     #[cfg(test)]
     fn job_of(&self, id: &str) -> Option<Job> {
-        lock(&self.jobs).get(id).cloned()
+        lock(&self.jobs).map.get(id).cloned()
     }
 
     fn done_of(&self, id: &str) -> usize {
-        lock(&self.jobs).get(id).map(|j| j.done).unwrap_or(0)
+        lock(&self.jobs).map.get(id).map(|j| j.done).unwrap_or(0)
     }
 
     /// 入队。已经在排队或下载中的帖子跳过。返回实际排进去的条数。
@@ -169,7 +204,8 @@ impl Queue {
     /// 返回被取消的条数。
     pub fn cancel(&self, ids: Option<&[String]>) -> usize {
         let mut jobs = lock(&self.jobs);
-        jobs.iter_mut()
+        jobs.map
+            .iter_mut()
             .filter(|(id, j)| is_live(&j.status) && ids.map(|l| l.contains(id)).unwrap_or(true))
             .map(|(_, j)| {
                 j.status = CANCELLED.into();
@@ -179,7 +215,7 @@ impl Queue {
 
     /// 还没 `done` 的任务（界面要展示排队中/下载中/失败原因；已完成的不用再传）
     pub fn open_jobs(&self) -> Vec<Job> {
-        lock(&self.jobs).values().filter(|j| j.status != DONE).cloned().collect()
+        lock(&self.jobs).map.values().filter(|j| j.status != DONE).cloned().collect()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -188,7 +224,7 @@ impl Queue {
 
     /// 排队中 + 下载中的任务数
     fn live_count(&self) -> usize {
-        lock(&self.jobs).values().filter(|j| is_live(&j.status)).count()
+        lock(&self.jobs).map.values().filter(|j| is_live(&j.status)).count()
     }
 }
 
@@ -262,7 +298,7 @@ async fn run_post(queue: &Queue, store: &RwLock<Store>, client: &reqwest::Client
             // 进度：每个数据块累加一次；任务被取消时返回 false 让下载停下来
             |n| {
                 let mut jobs = lock(&q.jobs);
-                match jobs.get_mut(id) {
+                match jobs.map.get_mut(id) {
                     Some(j) if j.status == RUNNING => {
                         j.bytes += n;
                         true
@@ -343,10 +379,7 @@ async fn run_post(queue: &Queue, store: &RwLock<Store>, client: &reqwest::Client
         ERROR
     };
     let text = err_text(&failures);
-    queue.patch(id, |j| {
-        j.status = status.into();
-        j.error = text.clone();
-    });
+    queue.settle(id, status, &text);
 }
 
 /// 视频顺带存一张官方封面图（卡片和播放器用它做预览）。失败不影响整体。
@@ -935,6 +968,33 @@ mod tests {
         assert_eq!(job.done, 2);
         assert_eq!(hits.lock().unwrap().as_slice(), ["/b.jpg".to_string()].as_slice());
         let _ = fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn finished_jobs_are_pruned_so_the_map_stays_bounded() {
+        // 已完成的任务不能随历史帖子数无限堆积：只留最近 KEEP_DONE 条，老的从任务表剔除
+        let total = KEEP_DONE + 8;
+        let ids: Vec<String> = (0..total).map(|i| format!("{}", 2000 + i)).collect();
+        let posts: Vec<Post> = ids.iter().map(|id| post(id, vec![])).collect();
+        let (store, queue) = setup("prune", posts).await;
+
+        for id in &ids {
+            queue.enqueue(std::slice::from_ref(id));
+            let job = wait_settled(&queue, id).await;
+            assert_eq!(job.status, DONE, "{}", job.error);
+        }
+
+        let (len, oldest_kept) = {
+            let jobs = queue.jobs.lock().unwrap();
+            (jobs.map.len(), jobs.map.contains_key(&ids[0]))
+        };
+        assert_eq!(len, KEEP_DONE, "任务表要被裁剪到窗口大小");
+        assert!(!oldest_kept, "最早的已完成任务应当已被剔除");
+        assert_eq!(queue.status_of(&ids[0]), None);
+        assert_eq!(queue.status_of(ids.last().unwrap()).as_deref(), Some(DONE));
+        assert!(queue.open_jobs().is_empty(), "裁剪不影响界面看到的未完成任务");
+        let root = store.read().await.root.clone();
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
