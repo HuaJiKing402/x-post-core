@@ -145,11 +145,22 @@ mod tests {
 
     #[test]
     fn normalize_collapses_separators() {
-        let p = normalize("F://x-likes");
-        let s = p.to_string_lossy().replace('\\', "/");
-        assert_eq!(s, "F:/x-likes");
-        assert!(p.is_absolute());
-        assert!(normalize("F://a//b").to_string_lossy().replace('\\', "/").ends_with("a/b"));
+        #[cfg(windows)]
+        {
+            let p = normalize("F://x-likes");
+            let s = p.to_string_lossy().replace('\\', "/");
+            assert_eq!(s, "F:/x-likes");
+            assert!(p.is_absolute());
+            assert!(normalize("F://a//b").to_string_lossy().replace('\\', "/").ends_with("a/b"));
+        }
+        // 非 Windows：盘符路径不是绝对路径，改用 POSIX 绝对路径验证同一归一化行为
+        #[cfg(not(windows))]
+        {
+            let p = normalize("//tmp//x-likes");
+            assert_eq!(p.to_string_lossy(), "/tmp/x-likes");
+            assert!(p.is_absolute());
+            assert!(normalize("//a//b").to_string_lossy().ends_with("a/b"));
+        }
     }
 
     #[test]
