@@ -1,40 +1,47 @@
 //! 下载队列。
 //!
-//! 设计要点（对应旧实现的问题）：
-//! - **全局有界并发**：固定 3 个 worker，各自一次处理一条帖子。旧实现给每条帖子各起一个任务、
-//!   各带一个信号量，勾 500 条就是 500 个任务同时往外冲。
+//! 设计要点：
+//! - **文件级全局有界并发**：默认 8 个 worker 共享一个通道，每个 worker 一次处理一个媒体文件
+//!   （并发度可由 `XPM_DOWNLOAD_CONCURRENCY` 覆盖）。任务按「展开 → 逐文件下载 → 聚合收尾」
+//!   三段推进，同一帖的多个媒体可以并行，收尾时统一判定 gone、写 Markdown 和总览。
 //! - **单文件失败不连坐**：一条帖子里有图片 403，剩下的照常下载，帖子状态记为 `partial`。
-//! - **重试 + 续传**：网络错误 / 429 / 5xx 退避重试；半截的 `.part` 用 Range 接着下。
-//! - **完整性校验**：下载字节数必须等于 Content-Length，否则不算完成。
-//! - **可取消**：取消就是把任务状态改掉，worker 在文件之间和每个数据块之间检查。
+//! - **重试 + 续传**：网络错误 / 429 / 5xx / 403 按服务端提示或指数退避重试；半截的 `.part`
+//!   带 `If-Range` 与 Range 接着下，并校验内容总量一致。
+//! - **完整性校验**：下载字节数必须等于 Content-Length / Content-Range 总量，否则不算完成。
+//! - **即时取消**：每个任务持有独立的 watch 取消通道，worker 在请求、收块、退避时都会响应取消。
+//! - **不阻塞 tokio 线程**：索引保存、目录清单、Markdown 生成与原子写盘都在 spawn_blocking 中执行。
 //! - **Markdown 在下载之后生成**：旧实现在下载前就生成了，文件大小全是 0.0 MB。
 
-use crate::model::{Media, Post};
+use crate::model::Media;
 use crate::store::Store;
 use crate::util;
+use reqwest::header::HeaderMap;
+use reqwest::StatusCode;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use tokio::io::AsyncWriteExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::sync::{mpsc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, oneshot, watch, Notify, RwLock};
 
-/// 同时处理多少条帖子（每条帖子内部的文件是顺序下载的）
-const WORKERS: usize = 3;
+/// 同时下载多少个媒体文件（跨帖子共享）。可由 `XPM_DOWNLOAD_CONCURRENCY` 覆盖。
+pub const DEFAULT_WORKERS: usize = 8;
+const MAX_WORKERS: usize = 32;
 /// 单个文件最多尝试次数
 const MAX_ATTEMPTS: u32 = 3;
 /// 失败原因最长保留多少字符（界面提示用）
 const MAX_ERROR_LEN: usize = 400;
-/// 任务表里最多保留多少条已完成（DONE）记录。
-///
-/// 完成的任务对界面已无意义（`open_jobs` 本来就把 done 过滤掉），长期运行不能随历史帖子数
-/// 无限增长；留一小段窗口，是为了「刚结束」的轮询还能通过 `status_of` 读到 "done"。
+/// 任务表里最多保留多少条已完成（DONE）记录
 const KEEP_DONE: usize = 64;
-/// 重试退避的基数（毫秒），每次翻倍；测试里调小
-static BACKOFF_MS: AtomicU64 = AtomicU64::new(600);
+/// 任务表里最多保留多少条非 DONE 终态（error / partial / cancelled）记录
+const KEEP_TERMINAL: usize = 200;
+/// 重试退避基数（毫秒）
+const DEFAULT_BACKOFF_MS: u64 = 600;
+/// 合并多个帖子的 gone 写盘时的等待窗口
+const GONE_FLUSH_WINDOW: Duration = Duration::from_millis(60);
 
 pub const QUEUED: &str = "queued";
 pub const RUNNING: &str = "running";
@@ -52,33 +59,64 @@ pub struct Job {
     pub done: usize,
     pub bytes: u64,
     pub error: String,
+    /// 最近采样的下载速率（字节/秒），0 表示暂无数据
+    pub speed_bps: u64,
+    /// 当前正在下载的媒体序号（1 起），0 表示无
+    pub current_file: usize,
+    /// 已发生的重试次数
+    pub retries: u32,
 }
 
-/// 任务表。`map` 是当前所有任务，`done` 记录最近完成的 id，用来裁剪 `map`。
+/// 一条帖子内部的文件级同步状态（不进序列化任务表）。
+struct Run {
+    /// 一旦取消就置 true；worker 通过 watch 立即感知
+    cancel: watch::Sender<bool>,
+    /// 尚未结束的媒体文件任务数；归零后 Finalize 才写 md / 结算
+    remaining: AtomicUsize,
+    finished: Notify,
+    /// 是否有媒体 404 / 410
+    gone: AtomicBool,
+    errors: Mutex<Vec<String>>,
+}
+
 #[derive(Default)]
 struct Jobs {
     map: HashMap<String, Job>,
-    /// 按完成先后排列的 DONE 任务 id；超过 [`KEEP_DONE`] 时把最老的从 `map` 剔除
+    /// 按完成先后排列的 DONE 任务 id
     done: VecDeque<String>,
+    /// 按完成先后排列的非 DONE 终态任务 id
+    terminal: VecDeque<String>,
+    /// 每条帖子的运行时句柄
+    runs: HashMap<String, Arc<Run>>,
+}
+
+struct GoneReq {
+    updates: Vec<(String, bool)>,
+    ack: Option<oneshot::Sender<()>>,
+}
+
+/// 队列分发单位。Expand 拆出若干 File 与一个 Finalize，使文件级并发不与 store 读取耦合。
+enum TaskItem {
+    Expand(String),
+    File { id: String, idx: usize },
+    Finalize(String),
 }
 
 pub struct Queue {
     jobs: Mutex<Jobs>,
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::UnboundedSender<TaskItem>,
+    gone_tx: mpsc::UnboundedSender<GoneReq>,
+    backoff_ms: AtomicU64,
+    /// 重建 index.md 的串行锁
+    index_lock: tokio::sync::Mutex<()>,
 }
 
 enum Fail {
-    /// 等一下再试可能就好了
-    Transient(String),
+    /// 等一下再试可能就好；`wait` 为服务端提示的等待时长
+    Transient { msg: String, wait: Option<Duration> },
     /// 链接失效、磁盘写不进去之类，重试没有意义
     Permanent(String),
-    /// 服务器明确说没有这条媒体（404 / 410）：已经下架，重试无意义。
-    ///
-    /// 比 `Permanent` 多做一件事——把整条帖子标成「已失效」，
-    /// 否则列表里永远显示「未下载」，用户点「下载未存档」会一次次去撞同一堵墙。
-    ///
-    /// 别把 **403** 归到这里：403 是「不让你取」（限流、节点被封、防盗链），
-    /// 媒体本身往往还在。曾经按 403 判定，一次批量下载就把 35 条好好的帖子标成了失效。
+    /// 404 / 410：媒体已下架，把整条帖子标成「已失效」
     Gone(String),
     /// 用户取消了
     Cancelled,
@@ -96,36 +134,103 @@ fn err_text(errors: &[String]) -> String {
     errors.join("；").chars().take(MAX_ERROR_LEN).collect()
 }
 
+/// 把同步重 IO 移出 tokio worker 线程，避免保存大索引时卡住整个运行时。
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+}
+
+/// 等待任务被取消；watch 保存最新值，因此不存在通知竞态。
+async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
+    while !*cancel.borrow() {
+        if cancel.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// 等待所有文件任务结束；先注册通知再检查计数，避免丢失唤醒。
+async fn wait_remaining(run: &Run) {
+    loop {
+        let notified = run.finished.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if run.remaining.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        notified.await;
+    }
+}
+
 impl Queue {
     /// 启动常驻 worker。空闲时它们只是等在通道上。
     pub fn spawn(store: Arc<RwLock<Store>>, client: reqwest::Client) -> Arc<Queue> {
-        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let workers = std::env::var("XPM_DOWNLOAD_CONCURRENCY")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_WORKERS)
+            .clamp(1, MAX_WORKERS);
+        Self::spawn_with_workers(store, client, workers)
+    }
+
+    pub fn spawn_with_workers(
+        store: Arc<RwLock<Store>>,
+        client: reqwest::Client,
+        workers: usize,
+    ) -> Arc<Queue> {
+        let (tx, rx) = mpsc::unbounded_channel::<TaskItem>();
+        let (gone_tx, gone_rx) = mpsc::unbounded_channel::<GoneReq>();
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
         let queue = Arc::new(Queue {
             jobs: Mutex::new(Jobs::default()),
             tx,
+            gone_tx,
+            backoff_ms: AtomicU64::new(DEFAULT_BACKOFF_MS),
+            index_lock: tokio::sync::Mutex::new(()),
         });
-        for _ in 0..WORKERS {
+
+        for _ in 0..workers.clamp(1, MAX_WORKERS) {
             let queue = queue.clone();
             let store = store.clone();
             let client = client.clone();
             let rx = rx.clone();
             tokio::spawn(async move {
                 loop {
-                    let id = rx.lock().await.recv().await;
-                    match id {
-                        Some(id) => {
-                            // 取出时可能已经被取消
-                            if queue.status_of(&id).as_deref() == Some(QUEUED) {
-                                run_post(&queue, &store, &client, &id).await;
-                            }
+                    let item = rx.lock().await.recv().await;
+                    match item {
+                        Some(TaskItem::Expand(id)) => queue.expand(&store, &id).await,
+                        Some(TaskItem::File { id, idx }) => {
+                            queue.run_file(&store, &client, &id, idx).await
                         }
+                        Some(TaskItem::Finalize(id)) => queue.finalize(&store, &id).await,
                         None => break,
                     }
                 }
             });
         }
+        tokio::spawn(gone_writer(store, gone_rx));
         queue
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_backoff_ms(&self, ms: u64) {
+        self.backoff_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// 等待所有 pending 的 gone 状态写入 posts.json（退出前或测试中用）。
+    pub async fn flush(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .gone_tx
+            .send(GoneReq {
+                updates: vec![],
+                ack: Some(tx),
+            })
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
     }
 
     fn set(&self, job: Job) {
@@ -139,23 +244,62 @@ impl Queue {
         }
     }
 
-    /// 写入终态。DONE 会记进完成队列，并把超出 [`KEEP_DONE`] 窗口的老记录从 `map` 剔除。
+    fn run_of(&self, id: &str) -> Option<Arc<Run>> {
+        lock(&self.jobs).runs.get(id).cloned()
+    }
+
+    fn push_error(&self, run: &Run, msg: String) {
+        lock(&run.errors).push(msg);
+    }
+
+    fn mark_running(&self, id: &str) -> bool {
+        let mut jobs = lock(&self.jobs);
+        match jobs.map.get_mut(id) {
+            Some(j) if j.status == QUEUED => {
+                j.status = RUNNING.into();
+                true
+            }
+            Some(j) if j.status == RUNNING => true,
+            _ => false,
+        }
+    }
+
+    fn finish_file(&self, id: &str) {
+        if let Some(run) = self.run_of(id) {
+            run.remaining.fetch_sub(1, Ordering::AcqRel);
+            run.finished.notify_waiters();
+        }
+    }
+
+    /// 写入终态并裁剪任务表：DONE 与非 DONE 终态分别按窗口保留。
     fn settle(&self, id: &str, status: &str, error: &str) {
         let mut jobs = lock(&self.jobs);
         {
             let Some(j) = jobs.map.get_mut(id) else { return };
             j.status = status.into();
             j.error = error.into();
+            j.speed_bps = 0;
+            j.current_file = 0;
+            j.retries = 0;
         }
-        if status != DONE {
-            return;
-        }
-        jobs.done.push_back(id.to_string());
-        while jobs.done.len() > KEEP_DONE {
-            let Some(old) = jobs.done.pop_front() else { break };
-            // 同一条帖子完成后可能被重新入队过：只有状态仍是 DONE 的才删得掉
-            if jobs.map.get(&old).is_some_and(|j| j.status == DONE) {
-                jobs.map.remove(&old);
+        jobs.runs.remove(id);
+        if status == DONE {
+            jobs.terminal.retain(|x| x != id);
+            jobs.done.push_back(id.to_string());
+            while jobs.done.len() > KEEP_DONE {
+                let Some(old) = jobs.done.pop_front() else { break };
+                if jobs.map.get(&old).is_some_and(|j| j.status == DONE) {
+                    jobs.map.remove(&old);
+                }
+            }
+        } else {
+            jobs.done.retain(|x| x != id);
+            jobs.terminal.push_back(id.to_string());
+            while jobs.terminal.len() > KEEP_TERMINAL {
+                let Some(old) = jobs.terminal.pop_front() else { break };
+                if jobs.map.get(&old).is_some_and(|j| !is_live(&j.status)) {
+                    jobs.map.remove(&old);
+                }
             }
         }
     }
@@ -163,6 +307,16 @@ impl Queue {
     /// 查询任务状态。已完成的任务只在完成后的窗口内保留，被裁掉之后再查返回 `None`。
     pub fn status_of(&self, id: &str) -> Option<String> {
         lock(&self.jobs).map.get(id).map(|j| j.status.clone())
+    }
+
+    /// 清空所有非活跃任务记录，返回删掉的条数。
+    pub fn clear_finished(&self) -> usize {
+        let mut jobs = lock(&self.jobs);
+        let before = jobs.map.len();
+        jobs.map.retain(|_, j| is_live(&j.status));
+        jobs.done.clear();
+        jobs.terminal.clear();
+        before - jobs.map.len()
     }
 
     #[cfg(test)]
@@ -186,7 +340,7 @@ impl Queue {
                 status: QUEUED.into(),
                 ..Default::default()
             });
-            if self.tx.send(id.clone()).is_err() {
+            if self.tx.send(TaskItem::Expand(id.clone())).is_err() {
                 self.patch(id, |j| {
                     j.status = ERROR.into();
                     j.error = "下载队列不可用，请重启程序".into();
@@ -198,22 +352,34 @@ impl Queue {
         count
     }
 
-    /// 取消任务：`ids` 为 None 时取消全部。排队中的立即取消；下载中的在下一个数据块前停下。
-    /// 返回被取消的条数。
+    /// 取消任务：`ids` 为 None 时取消全部。排队中的立即取消；下载中的在下一个请求/数据块前停下。
     pub fn cancel(&self, ids: Option<&[String]>) -> usize {
         let mut jobs = lock(&self.jobs);
-        jobs.map
-            .iter_mut()
-            .filter(|(id, j)| is_live(&j.status) && ids.map(|l| l.contains(id)).unwrap_or(true))
-            .map(|(_, j)| {
+        let matched: Vec<String> = jobs
+            .map
+            .iter()
+            .filter(|(id, j)| is_live(&j.status) && ids.map(|l| l.contains(*id)).unwrap_or(true))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &matched {
+            if let Some(j) = jobs.map.get_mut(id) {
                 j.status = CANCELLED.into();
-            })
-            .count()
+            }
+            if let Some(run) = jobs.runs.get(id) {
+                run.cancel.send_replace(true);
+            }
+        }
+        matched.len()
     }
 
     /// 还没 `done` 的任务（界面要展示排队中/下载中/失败原因；已完成的不用再传）
     pub fn open_jobs(&self) -> Vec<Job> {
-        lock(&self.jobs).map.values().filter(|j| j.status != DONE).cloned().collect()
+        lock(&self.jobs)
+            .map
+            .values()
+            .filter(|j| j.status != DONE)
+            .cloned()
+            .collect()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -222,166 +388,308 @@ impl Queue {
 
     /// 排队中 + 下载中的任务数
     fn live_count(&self) -> usize {
-        lock(&self.jobs).map.values().filter(|j| is_live(&j.status)).count()
-    }
-}
-
-struct Task {
-    post: Post,
-    dir: PathBuf,
-    names: Vec<String>,
-}
-
-async fn run_post(queue: &Queue, store: &RwLock<Store>, client: &reqwest::Client, id: &str) {
-    let task = {
-        let s = store.read().await;
-        s.posts.iter().find(|p| p.id == id).map(|p| Task {
-            post: p.clone(),
-            dir: s.post_dir(p),
-            names: s.names(p),
-        })
-    };
-    let Some(task) = task else {
-        queue.set(Job {
-            post_id: id.into(),
-            status: ERROR.into(),
-            error: "帖子不在库里".into(),
-            ..Default::default()
-        });
-        return;
-    };
-    queue.patch(id, |j| {
-        j.status = RUNNING.into();
-        j.total = task.post.media.len();
-        j.done = 0;
-        j.bytes = 0;
-        j.error.clear();
-    });
-    // 纯文字帖也走同一条路：不下载任何东西，但照样生成笔记
-    if let Err(e) = tokio::fs::create_dir_all(&task.dir).await {
-        queue.patch(id, |j| {
-            j.status = ERROR.into();
-            j.error = format!("创建目录失败：{e}");
-        });
-        return;
+        lock(&self.jobs)
+            .map
+            .values()
+            .filter(|j| is_live(&j.status))
+            .count()
     }
 
-    let mut failures: Vec<String> = Vec::new();
-    let mut cancelled = false;
-    // 任何一项媒体 404 / 410，整条帖子就算失效（同一条推文的媒体是一起下架的）
-    let mut gone = false;
-    let running = || queue.status_of(id).as_deref() == Some(RUNNING);
-    for (i, name) in task.names.iter().enumerate() {
-        if !running() {
-            cancelled = true;
-            break;
+    /// 展开一条帖子：读取媒体数，建立 Run 并把每个媒体与收尾任务送入通道。
+    async fn expand(&self, store: &Arc<RwLock<Store>>, id: &str) {
+        let found = {
+            let s = store.read().await;
+            s.posts.iter().find(|p| p.id == id).map(|p| p.media.len())
+        };
+        let Some(total) = found else {
+            self.settle(id, ERROR, "帖子不在库里");
+            return;
+        };
+        {
+            let mut jobs = lock(&self.jobs);
+            let Some(j) = jobs.map.get_mut(id) else { return };
+            if !is_live(&j.status) {
+                return;
+            }
+            j.total = total;
+            j.speed_bps = 0;
+            j.current_file = 0;
+            let run = Arc::new(Run {
+                cancel: watch::channel(false).0,
+                remaining: AtomicUsize::new(total),
+                finished: Notify::new(),
+                gone: AtomicBool::new(false),
+                errors: Mutex::new(Vec::new()),
+            });
+            jobs.runs.insert(id.to_string(), run);
         }
-        let dst = task.dir.join(name);
-        // 这里直接问文件系统（不走缓存）：下载时刻必须以磁盘为准
-        if let Ok(md) = fs::metadata(&dst) {
-            if md.len() > 0 {
-                queue.patch(id, |j| {
-                    j.done += 1;
-                    j.bytes += md.len();
-                });
-                continue;
+        for idx in 0..total {
+            if self.tx.send(TaskItem::File { id: id.into(), idx }).is_err() {
+                break;
             }
         }
-        let media = &task.post.media[i];
-        let q = queue;
+        let _ = self.tx.send(TaskItem::Finalize(id.into()));
+    }
+
+    /// 下载帖子的第 idx 个媒体文件。
+    async fn run_file(
+        &self,
+        store: &Arc<RwLock<Store>>,
+        client: &reqwest::Client,
+        id: &str,
+        idx: usize,
+    ) {
+        let Some(run) = self.run_of(id) else {
+            self.finish_file(id);
+            return;
+        };
+        let mut cancel = run.cancel.subscribe();
+        if !self.mark_running(id) || *cancel.borrow() {
+            self.patch(id, |j| j.current_file = 0);
+            self.finish_file(id);
+            return;
+        }
+        let task = {
+            let s = store.read().await;
+            s.posts
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| (p.clone(), s.post_dir(p), s.names(p)))
+        };
+        let Some((post, dir, names)) = task else {
+            self.push_error(&run, "帖子不在库里".into());
+            self.finish_file(id);
+            return;
+        };
+        let Some(name) = names.get(idx) else {
+            self.finish_file(id);
+            return;
+        };
+        let dst = dir.join(name);
+        self.patch(id, |j| j.current_file = idx + 1);
+        if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+            self.push_error(&run, format!("创建目录失败：{e}"));
+            self.patch(id, |j| j.current_file = 0);
+            self.finish_file(id);
+            return;
+        }
+
+        // 直接问文件系统（不走缓存）：下载时刻必须以磁盘为准。
+        if let Ok(md) = fs::metadata(&dst) {
+            if md.len() > 0 {
+                self.patch(id, |j| {
+                    j.done += 1;
+                    j.bytes += md.len();
+                    j.current_file = 0;
+                });
+                self.finish_file(id);
+                return;
+            }
+        }
+
+        let media = &post.media[idx];
+        let queue = self;
+        let mut last = Instant::now();
+        let mut last_bytes = 0u64;
+        let mut speed = 0u64;
         let got = fetch_file(
             client,
             &media.best,
             &dst,
-            // 进度：每个数据块累加一次；任务被取消时返回 false 让下载停下来
+            &mut cancel,
+            self.backoff_ms.load(Ordering::Relaxed),
             |n| {
-                let mut jobs = lock(&q.jobs);
-                match jobs.map.get_mut(id) {
-                    Some(j) if j.status == RUNNING => {
-                        j.bytes += n;
-                        true
-                    }
-                    _ => false,
+                let now = Instant::now();
+                let dt = now.duration_since(last).as_millis();
+                if dt >= 250 {
+                    let bps = last_bytes.saturating_mul(1000) / dt.max(1) as u64;
+                    speed = (speed.saturating_mul(3) + bps) / 4;
+                    last = now;
+                    last_bytes = 0;
                 }
+                last_bytes += n;
+                queue.patch(id, |j| {
+                    j.bytes += n;
+                    j.speed_bps = speed;
+                });
+                queue.status_of(id).as_deref() == Some(RUNNING)
             },
-            |n| q.patch(id, |j| j.bytes = j.bytes.saturating_sub(n)),
+            |n| queue.patch(id, |j| j.bytes = j.bytes.saturating_sub(n)),
+            || queue.patch(id, |j| j.retries += 1),
         )
         .await;
+
         match got {
             Ok(_) => {
-                queue.patch(id, |j| j.done += 1);
-                save_cover(client, &task.post.media[i], &task.dir, id, i).await;
+                self.patch(id, |j| {
+                    j.done += 1;
+                    j.speed_bps = 0;
+                    j.current_file = 0;
+                });
+                save_cover(client, media, &dir, id, idx, &cancel).await;
             }
-            Err(Fail::Cancelled) => {
-                cancelled = true;
-                break;
-            }
+            Err(Fail::Cancelled) => {}
             Err(Fail::Gone(msg)) => {
-                gone = true;
-                failures.push(format!("媒体 {}：{msg}（已下架）", i + 1));
+                run.gone.store(true, Ordering::Release);
+                self.push_error(&run, format!("媒体 {}：{msg}（已下架）", idx + 1));
             }
-            Err(Fail::Transient(msg)) | Err(Fail::Permanent(msg)) => {
-                failures.push(format!("媒体 {}：{}", i + 1, msg));
+            Err(Fail::Transient { msg, .. }) | Err(Fail::Permanent(msg)) => {
+                self.push_error(&run, format!("媒体 {}：{msg}", idx + 1));
             }
+        }
+        self.patch(id, |j| j.current_file = 0);
+        self.finish_file(id);
+    }
+
+    /// 收尾：等本帖所有文件结束，持久化 gone、生成 Markdown、必要时重建 index.md 并结算。
+    async fn finalize(&self, store: &Arc<RwLock<Store>>, id: &str) {
+        let Some(run) = self.run_of(id) else { return };
+        wait_remaining(&run).await;
+
+        let live = self
+            .status_of(id)
+            .as_deref()
+            .is_some_and(is_live);
+        let cancelled = *run.cancel.borrow() || !live;
+        let failures = std::mem::take(&mut *lock(&run.errors));
+        let gone = run.gone.load(Ordering::Acquire);
+        let all_ok = failures.is_empty() && !cancelled;
+        let gone_change = if gone || all_ok { Some(gone) } else { None };
+
+        // 合并一批帖子的 gone 更新，避免每标一条失效就全量重写一次 posts.json；
+        // 等写盘确认后再结算，保证界面读到的状态与索引一致。
+        let ack = gone_change.map(|g| {
+            let (tx, rx) = oneshot::channel();
+            let _ = self.gone_tx.send(GoneReq {
+                updates: vec![(id.to_string(), g)],
+                ack: Some(tx),
+            });
+            rx
+        });
+
+        let post_info = {
+            let s = store.read().await;
+            s.posts
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| (p.clone(), s.post_dir(p)))
+        };
+        let Some((post, dir)) = post_info else {
+            self.settle(id, ERROR, "帖子不在库里");
+            return;
+        };
+
+        // 不论成败都写 Markdown：正文里的「未下载」清单就是磁盘的真实状态。
+        let s = store.clone();
+        let d = dir.clone();
+        let p = post.clone();
+        let md = blocking(move || {
+            let guard = s.blocking_read();
+            guard.invalidate(&d);
+            guard.md_body(&p)
+        })
+        .await;
+        let md_path = dir.join(format!("{id}.md"));
+        let mut failures = failures;
+        if let Err(e) = blocking(move || util::write_atomic(&md_path, md.as_bytes())).await {
+            failures.push(format!("写 Markdown 失败：{e}"));
+        }
+        {
+            let s = store.clone();
+            let d = dir.clone();
+            blocking(move || s.blocking_read().invalidate(&d)).await;
+        }
+
+        if let Some(rx) = ack {
+            let _ = rx.await;
+        }
+
+        // 唯一活跃任务时先重建总览再结算，调用方看到终态即可读到最新 index.md；
+        // 多帖并发收尾时由最后一个收尾的任务在 settle 后补建。
+        let sole_live = self.live_count() == 1;
+        if sole_live {
+            self.rebuild_index(store).await;
+        }
+
+        let status = if cancelled {
+            CANCELLED
+        } else if failures.is_empty() {
+            DONE
+        } else if self.done_of(id) > 0 {
+            PARTIAL
+        } else {
+            ERROR
+        };
+        self.settle(id, status, &err_text(&failures));
+        if !sole_live {
+            self.rebuild_index(store).await;
         }
     }
 
-    // 「已失效」落库：写进 posts.json，重启后筛选还在。
-    // 放在这一批媒体下完之后、生成 Markdown 之前——md 里要不要提这件事是另一回事。
-    //
-    // 反向也要处理：整条全部下成功时清掉旧标记。之前按 403 判定误伤过的帖子，
-    // 用户重新下一次就能自己恢复，不用手工改索引。
-    let all_ok = failures.is_empty() && !cancelled;
-    if gone || all_ok {
-        let mut s = store.write().await;
-        let mut changed = false;
-        if let Some(p) = s.posts.iter_mut().find(|p| p.id == id) {
-            if p.gone != gone {
-                p.gone = gone;
-                changed = true;
-            }
-        }
-        if changed {
-            if let Err(e) = s.save() {
-                failures.push(format!("记录失效状态失败：{e}"));
-            }
+    /// 只剩 0~1 个活跃任务时重建总览；持锁避免并发重复写。
+    async fn rebuild_index(&self, store: &Arc<RwLock<Store>>) {
+        let _guard = self.index_lock.lock().await;
+        if self.live_count() <= 1 {
+            let s = store.clone();
+            blocking(move || s.blocking_read().write_index()).await;
         }
     }
+}
 
-    // 磁盘状态变了，清单缓存作废，再据此生成 Markdown。
-    // 不论成败都写：正文里的「未下载」清单就是磁盘的真实状态，用户在 Obsidian 里能看到缺了什么。
-    let md = {
-        let s = store.read().await;
-        s.invalidate(&task.dir);
-        s.md_body(&task.post)
-    };
-    if let Err(e) = util::write_atomic(&task.dir.join(format!("{id}.md")), md.as_bytes()) {
-        failures.push(format!("写 Markdown 失败：{e}"));
+/// 批量把 gone 状态落进 posts.json：一批更新只做一次全量索引写入。
+async fn gone_writer(store: Arc<RwLock<Store>>, mut rx: mpsc::UnboundedReceiver<GoneReq>) {
+    while let Some(first) = rx.recv().await {
+        let mut batch = vec![first];
+        if let Ok(Some(next)) = tokio::time::timeout(GONE_FLUSH_WINDOW, rx.recv()).await {
+            batch.push(next);
+            while let Ok(next) = rx.try_recv() {
+                batch.push(next);
+            }
+        }
+        let mut updates = Vec::new();
+        let mut acks = Vec::new();
+        for req in batch {
+            updates.extend(req.updates);
+            if let Some(ack) = req.ack {
+                acks.push(ack);
+            }
+        }
+        if !updates.is_empty() {
+            let s = store.clone();
+            let _ = blocking(move || {
+                let mut guard = s.blocking_write();
+                let mut changed = false;
+                for (id, gone) in updates {
+                    if let Some(p) = guard.posts.iter_mut().find(|p| p.id == id) {
+                        if p.gone != gone {
+                            p.gone = gone;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    if let Err(e) = guard.save() {
+                        util::log(&format!("记录失效状态失败：{e}"));
+                    }
+                }
+            })
+            .await;
+        }
+        for ack in acks {
+            let _ = ack.send(());
+        }
     }
-    {
-        let s = store.read().await;
-        s.invalidate(&task.dir);
-    }
-    // 最后一帖收尾时顺手重建 index.md 总览（趁本任务还没结束，不会被并发的新任务插队）
-    if queue.live_count() == 1 {
-        store.read().await.write_index();
-    }
-
-    let status = if cancelled {
-        CANCELLED
-    } else if failures.is_empty() {
-        DONE
-    } else if queue.done_of(id) > 0 {
-        PARTIAL
-    } else {
-        ERROR
-    };
-    let text = err_text(&failures);
-    queue.settle(id, status, &text);
 }
 
 /// 视频顺带存一张官方封面图（卡片和播放器用它做预览）。失败不影响整体。
-async fn save_cover(client: &reqwest::Client, media: &Media, dir: &Path, id: &str, idx: usize) {
+async fn save_cover(
+    client: &reqwest::Client,
+    media: &Media,
+    dir: &Path,
+    id: &str,
+    idx: usize,
+    cancel: &watch::Receiver<bool>,
+) {
     if media.thumb.is_empty() {
         return;
     }
@@ -389,23 +697,21 @@ async fn save_cover(client: &reqwest::Client, media: &Media, dir: &Path, id: &st
     if fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
         return;
     }
-    let Ok(resp) = client
-        .get(&media.thumb)
-        .header("Referer", "https://x.com/")
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-    else {
-        return;
+    let mut c = cancel.clone();
+    let resp = tokio::select! {
+        _ = wait_cancel(&mut c) => return,
+        r = client
+            .get(&media.thumb)
+            .header("Referer", "https://x.com/")
+            .timeout(Duration::from_secs(30))
+            .send() => match r { Ok(r) if r.status().is_success() => r, _ => return }
     };
-    if !resp.status().is_success() {
-        return;
-    }
-    if let Ok(body) = resp.bytes().await {
-        if !body.is_empty() {
-            let _ = util::write_atomic(&path, &body);
-        }
-    }
+    let mut c = cancel.clone();
+    let body = tokio::select! {
+        _ = wait_cancel(&mut c) => return,
+        b = resp.bytes() => match b { Ok(b) if !b.is_empty() => b, _ => return }
+    };
+    let _ = blocking(move || util::write_atomic(&path, &body)).await;
 }
 
 /// `Content-Range: bytes 100-999/1000` → 1000
@@ -413,12 +719,53 @@ fn range_total(value: &str) -> Option<u64> {
     value.rsplit('/').next()?.trim().parse().ok()
 }
 
-/// 用时间戳低位做一点抖动，避免几个 worker 同时重试（不为此引入随机数依赖）
-fn jitter() -> u64 {
+/// 用时间戳低位做一点抖动，避免几个 worker 同时重试。
+fn jitter(max_ms: u64) -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64 % 250)
+        .map(|d| d.subsec_nanos() as u64 % max_ms.max(1))
         .unwrap_or(0)
+}
+
+/// 429 优先按 Retry-After / x-rate-limit-reset 等待，夹在 2~60 秒；5xx 短等。
+/// 测试把退避基数调得极小时按比例缩短，避免单测真的睡几十秒。
+fn retry_wait(status: StatusCode, headers: &HeaderMap, base_ms: u64) -> Duration {
+    if base_ms <= 10 {
+        return Duration::from_millis(base_ms * 4);
+    }
+    let wait = if status == StatusCode::TOO_MANY_REQUESTS {
+        headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| {
+                headers
+                    .get("x-rate-limit-reset")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .map(|reset| (reset - chrono::Utc::now().timestamp()).max(0) as u64)
+            })
+            .unwrap_or(15)
+            .clamp(2, 60)
+    } else {
+        2
+    };
+    Duration::from_secs(wait)
+}
+
+fn forbidden_wait(base_ms: u64) -> Duration {
+    if base_ms <= 10 {
+        return Duration::from_millis(base_ms * 8 + jitter(base_ms));
+    }
+    Duration::from_millis((base_ms * 12).min(30_000) + jitter(1_000))
+}
+
+fn exp_backoff(base_ms: u64, attempt: u32) -> Duration {
+    Duration::from_millis(
+        base_ms
+            .saturating_mul(1u64 << (attempt - 1))
+            .saturating_add(jitter(250)),
+    )
 }
 
 /// 下载一个文件到 `dst`。进行中的数据写在 `<dst>.part`，完成后原子落位。
@@ -426,26 +773,49 @@ async fn fetch_file(
     client: &reqwest::Client,
     url: &str,
     dst: &Path,
+    cancel: &mut watch::Receiver<bool>,
+    backoff_ms: u64,
     mut progress: impl FnMut(u64) -> bool,
     mut rollback: impl FnMut(u64),
+    mut on_retry: impl FnMut(),
 ) -> Result<u64, Fail> {
     let mut part_name = dst.file_name().unwrap_or_default().to_os_string();
     part_name.push(".part");
     let part = dst.with_file_name(part_name);
 
     let mut attempt: u32 = 0;
+    let mut known_total: Option<u64> = None;
+    let mut validator: Option<String> = None;
     loop {
+        if *cancel.borrow() {
+            return Err(Fail::Cancelled);
+        }
         attempt += 1;
-        // 上次没下完的部分：让服务器从断点接着给
+        // 上次没下完的部分：带 If-Range 让服务器从断点接着给
         let have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        let mut req = client
-            .get(url)
-            .header("Referer", "https://x.com/");
+        let mut req = client.get(url).header("Referer", "https://x.com/");
         if have > 0 {
             req = req.header("Range", format!("bytes={have}-"));
+            if let Some(v) = &validator {
+                req = req.header("If-Range", v);
+            }
         }
         let mut attempt_bytes: u64 = 0;
-        let outcome = once(req, &part, have, &mut attempt_bytes, &mut progress).await;
+        let mut watch_wait = cancel.clone();
+        let outcome = tokio::select! {
+            _ = wait_cancel(&mut watch_wait) => Err(Fail::Cancelled),
+            r = once(
+                req,
+                &part,
+                have,
+                &mut attempt_bytes,
+                &mut progress,
+                &mut known_total,
+                &mut validator,
+                cancel,
+                backoff_ms,
+            ) => r,
+        };
         if outcome.is_err() && attempt_bytes > 0 {
             // 这次尝试作废，进度条把它的字节数退回去
             rollback(attempt_bytes);
@@ -453,12 +823,20 @@ async fn fetch_file(
         match outcome {
             Ok(n) => return Ok(n),
             Err(e @ (Fail::Permanent(_) | Fail::Gone(_) | Fail::Cancelled)) => return Err(e),
-            Err(Fail::Transient(_)) if attempt < MAX_ATTEMPTS => {
-                let base = BACKOFF_MS.load(Ordering::Relaxed);
-                tokio::time::sleep(Duration::from_millis(base * (1 << (attempt - 1)) + jitter())).await;
-            }
-            Err(Fail::Transient(msg)) => {
-                return Err(Fail::Transient(format!("{msg}（已重试 {} 次）", attempt - 1)));
+            Err(Fail::Transient { msg, wait }) => {
+                if attempt >= MAX_ATTEMPTS {
+                    return Err(Fail::Transient {
+                        msg: format!("{msg}（已重试 {} 次）", attempt - 1),
+                        wait: None,
+                    });
+                }
+                on_retry();
+                let delay = wait.unwrap_or_else(|| exp_backoff(backoff_ms, attempt));
+                let mut sleep_cancel = cancel.clone();
+                tokio::select! {
+                    _ = wait_cancel(&mut sleep_cancel) => return Err(Fail::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
             }
         }
     }
@@ -470,33 +848,62 @@ async fn once(
     have: u64,
     attempt_bytes: &mut u64,
     progress: &mut impl FnMut(u64) -> bool,
+    known_total: &mut Option<u64>,
+    validator: &mut Option<String>,
+    cancel: &watch::Receiver<bool>,
+    backoff_ms: u64,
 ) -> Result<u64, Fail> {
-    let mut resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => return Err(Fail::Transient(util::describe(&e))),
+    let mut send_cancel = cancel.clone();
+    let mut resp = tokio::select! {
+        _ = wait_cancel(&mut send_cancel) => return Err(Fail::Cancelled),
+        r = req.send() => match r {
+            Ok(r) => r,
+            Err(e) => return Err(Fail::Transient { msg: util::describe(&e), wait: None }),
+        },
     };
     let status = resp.status();
-    if status.as_u16() == 429 || status.is_server_error() {
-        return Err(Fail::Transient(format!("HTTP {status}")));
+    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return Err(Fail::Transient {
+            msg: format!("HTTP {status}"),
+            wait: Some(retry_wait(status, resp.headers(), backoff_ms)),
+        });
     }
     if !status.is_success() {
         // 半截文件没有保留的价值
         let _ = fs::remove_file(part);
+        *known_total = None;
+        *validator = None;
         // 404 / 410 才是「这条媒体不存在了」——只有它够格标成已失效
-        if status == reqwest::StatusCode::NOT_FOUND
-            || status == reqwest::StatusCode::GONE
-        {
+        if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
             return Err(Fail::Gone(format!("HTTP {status}")));
         }
         // 403 是「不让你取」而不是「没有」：限流、节点被 pbs 拦、防盗链都会回 403。
         // 当成可重试的失败，帖子留在「未下载」里，用户换个时间（或换个网络）还能再下。
-        if status == reqwest::StatusCode::FORBIDDEN {
-            return Err(Fail::Transient(format!("HTTP {status}（节点被拒，稍后重试）")));
+        if status == StatusCode::FORBIDDEN {
+            return Err(Fail::Transient {
+                msg: "HTTP 403（节点被拒，稍后重试）".into(),
+                wait: Some(forbidden_wait(backoff_ms)),
+            });
         }
         return Err(Fail::Permanent(format!("HTTP {status}")));
     }
 
-    let partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
+    // 记录资源校验器，供后续续传带 If-Range
+    if let Some(etag) = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+    {
+        *validator = Some(etag.to_string());
+    } else if let Some(lm) = resp
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+    {
+        *validator = Some(lm.to_string());
+    }
+
+    let partial = status == StatusCode::PARTIAL_CONTENT;
     let expected: Option<u64> = if partial {
         let header = resp
             .headers()
@@ -505,11 +912,30 @@ async fn once(
             .unwrap_or("");
         if !header.starts_with(&format!("bytes {have}-")) {
             let _ = fs::remove_file(part);
-            return Err(Fail::Transient("服务器返回的分段与请求不一致，从头重下".into()));
+            *known_total = None;
+            return Err(Fail::Transient {
+                msg: "服务器返回的分段与请求不一致，从头重下".into(),
+                wait: None,
+            });
         }
-        range_total(header)
+        let total = range_total(header);
+        // 服务端中途换了资源：已下载的字节不能和新内容拼接，丢弃 .part 从头来。
+        if let (Some(prev), Some(now)) = (*known_total, total) {
+            if prev != now {
+                let _ = fs::remove_file(part);
+                *known_total = None;
+                return Err(Fail::Transient {
+                    msg: "服务器文件已变化，从头重下".into(),
+                    wait: None,
+                });
+            }
+        }
+        *known_total = total;
+        total
     } else {
-        resp.content_length()
+        let len = resp.content_length();
+        *known_total = len;
+        len
     };
     // 服务器不支持 Range（回了 200）就从头来，把旧的半截覆盖掉
     let append = partial && have > 0;
@@ -529,7 +955,15 @@ async fn once(
 
     let mut outcome: Result<(), Fail> = Ok(());
     loop {
-        match resp.chunk().await {
+        let mut chunk_cancel = cancel.clone();
+        let chunk = tokio::select! {
+            _ = wait_cancel(&mut chunk_cancel) => {
+                outcome = Err(Fail::Cancelled);
+                break;
+            }
+            c = resp.chunk() => c,
+        };
+        match chunk {
             Ok(Some(chunk)) => {
                 if let Err(e) = file.write_all(&chunk).await {
                     outcome = Err(Fail::Permanent(format!("写入失败：{e}")));
@@ -539,14 +973,16 @@ async fn once(
                 written += n;
                 *attempt_bytes += n;
                 if !progress(n) {
-                    // 任务被取消
                     outcome = Err(Fail::Cancelled);
                     break;
                 }
             }
             Ok(None) => break,
             Err(e) => {
-                outcome = Err(Fail::Transient(format!("传输中断：{}", util::describe(&e))));
+                outcome = Err(Fail::Transient {
+                    msg: format!("传输中断：{}", util::describe(&e)),
+                    wait: None,
+                });
                 break;
             }
         }
@@ -563,7 +999,10 @@ async fn once(
             if written > exp {
                 let _ = fs::remove_file(part);
             }
-            return Err(Fail::Transient(format!("文件不完整（{written}/{exp} 字节）")));
+            return Err(Fail::Transient {
+                msg: format!("文件不完整（{written}/{exp} 字节）"),
+                wait: None,
+            });
         }
     }
     if written == 0 {
@@ -578,12 +1017,13 @@ async fn once(
     })?;
     Ok(written)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Post;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::path::PathBuf;
 
     /// 假媒体服务器：按路径给内容，支持 Range。可以指定某条路径「前 N 次返回错误码」，
     /// 或者「声明 Content-Length 但只发一半就断开」。每个请求都记进 hits 供断言。
@@ -592,6 +1032,16 @@ mod tests {
         data: Vec<(&'static str, &'static str)>,
         fail_first: Vec<(&'static str, u16, u32)>,
         cut: Vec<(&'static str, usize)>,
+        /// 只对第一次请求生效的截断（配合 mutate_after 使用）
+        cut_first: Vec<(&'static str, usize)>,
+        /// 第 N 次之后换成另一份内容（用来测续传时服务端换了资源）
+        mutate_after: Vec<(&'static str, &'static str, u32)>,
+        /// 命中这些前缀时只接受连接、不回响应（用来测卡住时的取消）
+        hang: Vec<&'static str>,
+        /// 等到累计收到这么多个请求才回响应（用来测文件级并发）
+        hold_until_hits: usize,
+        /// 附加在错误响应上的响应头（如 Retry-After）
+        fail_headers: Vec<(&'static str, &'static str)>,
     }
 
     impl Mock {
@@ -626,15 +1076,37 @@ mod tests {
         hits.lock().unwrap().push(format!("{path}{}", range.as_deref().map(|r| format!(" [{r}]")).unwrap_or_default()));
         let nth = { let mut m = seen.lock().unwrap(); let e = m.entry(path.clone()).or_insert(0); *e += 1; *e };
 
+        if rules.hang.iter().any(|p| path.starts_with(p)) {
+            std::thread::sleep(Duration::from_secs(3));
+            return;
+        }
+        if rules.hold_until_hits > 0 {
+            for _ in 0..75 {
+                if hits.lock().unwrap().len() >= rules.hold_until_hits {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         if let Some((_, code, times)) = rules.fail_first.iter().find(|(p, _, _)| *p == path) {
             if nth <= *times {
                 let body = "try later";
-                let resp = format!("HTTP/1.1 {code} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let mut resp = format!("HTTP/1.1 {code} X\r\ncontent-length: {}\r\n", body.len());
+                for (k, v) in &rules.fail_headers {
+                    resp.push_str(&format!("{k}: {v}\r\n"));
+                }
+                resp.push_str("connection: close\r\n\r\n");
                 let _ = s.write_all(resp.as_bytes());
                 return;
             }
         }
-        let data: Vec<u8> = rules.data.iter().find(|(p, _)| *p == path).map(|(_, d)| d.as_bytes().to_vec()).unwrap_or_default();
+        let mut chosen = rules.data.iter().find(|(p, _)| *p == path).map(|(_, d)| *d).unwrap_or("");
+        for (p, d, after) in &rules.mutate_after {
+            if p == &path && nth > *after {
+                chosen = d;
+            }
+        }
+        let data: Vec<u8> = chosen.as_bytes().to_vec();
         if data.is_empty() {
             let resp = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
             let _ = s.write_all(resp.as_bytes());
@@ -647,7 +1119,14 @@ mod tests {
             }
             _ => ("200 OK", 0, data.clone()),
         };
-        let cut = rules.cut.iter().find(|(p, _)| *p == path).map(|(_, n)| *n).unwrap_or(0);
+        let cut = rules
+            .cut_first
+            .iter()
+            .find(|(p, _)| *p == path)
+            .filter(|_| nth == 1)
+            .map(|(_, n)| *n)
+            .or_else(|| rules.cut.iter().find(|(p, _)| *p == path).map(|(_, n)| *n))
+            .unwrap_or(0);
         let declared = if cut > 0 { body.len() + cut } else { body.len() };
         let mut resp = format!("HTTP/1.1 {status}\r\ncontent-type: application/octet-stream\r\ncontent-length: {declared}\r\n");
         if status.starts_with("206") {
@@ -702,6 +1181,7 @@ mod tests {
         }
         let store = Arc::new(RwLock::new(store));
         let queue = Queue::spawn(store.clone(), reqwest::Client::new());
+        queue.set_backoff_ms(5);
         (store, queue)
     }
 
@@ -723,7 +1203,6 @@ mod tests {
 
     #[tokio::test]
     async fn downloads_everything_then_writes_markdown() {
-        BACKOFF_MS.store(5, Ordering::Relaxed);
         let (base, hits) = Mock {
             data: vec![("/a.jpg", "AAAA"), ("/b.mp4", "BBBBBBBB"), ("/cover.jpg", "JPEGJPEG")],
             ..Default::default()
@@ -756,7 +1235,6 @@ mod tests {
 
     #[tokio::test]
     async fn retries_transient_server_errors() {
-        BACKOFF_MS.store(5, Ordering::Relaxed);
         let (base, hits) = Mock {
             data: vec![("/flaky.mp4", "XYZ")],
             fail_first: vec![("/flaky.mp4", 503, 1)],
@@ -821,7 +1299,6 @@ mod tests {
     async fn forbidden_is_retried_but_never_marks_gone() {
         // 403 是「不让你取」（限流 / 节点被拒），不是「没有」：
         // 必须照常重试，而且绝不能把帖子标成失效——这条是 35 条误判换来的。
-        BACKOFF_MS.store(5, Ordering::Relaxed);
         let (base, hits) = Mock {
             fail_first: vec![("/blocked.jpg", 403, 99)],
             ..Default::default()
@@ -887,7 +1364,6 @@ mod tests {
 
     #[tokio::test]
     async fn truncated_body_is_rejected_and_kept_for_resume() {
-        BACKOFF_MS.store(5, Ordering::Relaxed);
         let (base, hits) = Mock {
             data: vec![("/cut.mp4", "AAAABBBB")],
             cut: vec![("/cut.mp4", 8)],
@@ -1000,5 +1476,200 @@ mod tests {
         assert_eq!(range_total("garbage"), None);
         let long: String = std::iter::repeat_n('x', MAX_ERROR_LEN + 50).collect();
         assert_eq!(err_text(&[long]).chars().count(), MAX_ERROR_LEN);
+    }
+
+    #[test]
+    fn retry_wait_uses_retry_after() {
+        let mut h = HeaderMap::new();
+        h.insert(reqwest::header::RETRY_AFTER, "12".parse().unwrap());
+        assert_eq!(
+            retry_wait(StatusCode::TOO_MANY_REQUESTS, &h, 600),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            retry_wait(StatusCode::TOO_MANY_REQUESTS, &h, 5),
+            Duration::from_millis(20),
+            "测试用小退避基数时按比例缩短"
+        );
+        assert_eq!(
+            retry_wait(StatusCode::INTERNAL_SERVER_ERROR, &h, 600),
+            Duration::from_secs(2)
+        );
+    }
+
+    async fn wait_finalized(queue: &Queue) {
+        for _ in 0..2000 {
+            if lock(&queue.jobs).runs.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("任务没有完成收尾");
+    }
+
+    #[tokio::test]
+    async fn cancel_during_stalled_response_is_immediate() {
+        let (base, hits) = Mock {
+            hang: vec!["/slow"],
+            ..Default::default()
+        }
+        .start();
+        let (store, queue) = setup(
+            "cancel-hang",
+            vec![post("1", vec![media(&base, "slow.jpg", "jpg", "")])],
+        )
+        .await;
+        queue.enqueue(&["1".into()]);
+        for _ in 0..200 {
+            if !hits.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(hits.lock().unwrap().len(), 1, "请求已发出但服务端不响应");
+        let t0 = Instant::now();
+        assert_eq!(queue.cancel(Some(&["1".into()])), 1);
+        wait_finalized(&queue).await;
+        assert_eq!(queue.status_of("1").as_deref(), Some(CANCELLED));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "取消应当毫秒级生效，实际 {:?}",
+            t0.elapsed()
+        );
+        let root = store.read().await.root.clone();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_backoff_does_not_retry() {
+        let (base, hits) = Mock {
+            fail_first: vec![("/flaky.jpg", 503, 99)],
+            ..Default::default()
+        }
+        .start();
+        let (store, queue) = setup(
+            "cancel-backoff",
+            vec![post("1", vec![media(&base, "flaky.jpg", "jpg", "")])],
+        )
+        .await;
+        queue.set_backoff_ms(3000);
+        queue.enqueue(&["1".into()]);
+        for _ in 0..200 {
+            if !hits.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(hits.lock().unwrap().len(), 1);
+        queue.cancel(None);
+        wait_finalized(&queue).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(hits.lock().unwrap().len(), 1, "取消后不应再发重试请求");
+        let root = store.read().await.root.clone();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn resume_discards_part_when_server_changes_resource() {
+        let (base, hits) = Mock {
+            data: vec![("/x.mp4", "AAAABBBB")],
+            cut_first: vec![("/x.mp4", 4)],
+            mutate_after: vec![("/x.mp4", "0123456789ABCDEF", 1)],
+            ..Default::default()
+        }
+        .start();
+        let (store, queue) =
+            setup("resume-change", vec![post("4", vec![media(&base, "x.mp4", "mp4", "")])]).await;
+        queue.enqueue(&["4".into()]);
+        let job = wait_settled(&queue, "4").await;
+        assert_eq!(job.status, DONE, "{}", job.error);
+        assert_eq!(
+            hits.lock().unwrap().as_slice(),
+            ["/x.mp4", "/x.mp4 [bytes=8-]", "/x.mp4"],
+            "发现总量不一致后应丢弃 .part 从头重下"
+        );
+        let dir = post_dir(&store, "4").await;
+        assert_eq!(fs::read(dir.join("4_01.mp4")).unwrap(), b"0123456789ABCDEF");
+        assert!(!dir.join("4_01.mp4.part").exists());
+        let root = store.read().await.root.clone();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn media_files_download_concurrently() {
+        let (base, hits) = Mock {
+            data: vec![("/a.jpg", "AAAA"), ("/b.jpg", "BBBB")],
+            hold_until_hits: 2,
+            ..Default::default()
+        }
+        .start();
+        let (store, queue) = setup(
+            "parallel",
+            vec![post(
+                "1",
+                vec![media(&base, "a.jpg", "jpg", ""), media(&base, "b.jpg", "jpg", "")],
+            )],
+        )
+        .await;
+        let t0 = Instant::now();
+        queue.enqueue(&["1".into()]);
+        let job = wait_settled(&queue, "1").await;
+        assert_eq!(job.status, DONE, "{}", job.error);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "同一帖的两个文件应并行下载，实际 {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(hits.lock().unwrap().len(), 2);
+        let dir = post_dir(&store, "1").await;
+        assert_eq!(fs::read(dir.join("1_01.jpg")).unwrap(), b"AAAA");
+        assert_eq!(fs::read(dir.join("1_02.jpg")).unwrap(), b"BBBB");
+        let root = store.read().await.root.clone();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn concurrent_posts_rebuild_index() {
+        let (base, _) = Mock {
+            data: vec![("/a.jpg", "AAAA"), ("/b.jpg", "BBBB")],
+            ..Default::default()
+        }
+        .start();
+        let posts: Vec<Post> = ["1", "2", "3"]
+            .iter()
+            .map(|id| {
+                post(
+                    id,
+                    vec![media(&base, "a.jpg", "jpg", ""), media(&base, "b.jpg", "jpg", "")],
+                )
+            })
+            .collect();
+        let (store, queue) = setup("concurrent-index", posts).await;
+        queue.enqueue(&["1".into(), "2".into(), "3".into()]);
+        for id in ["1", "2", "3"] {
+            let job = wait_settled(&queue, id).await;
+            assert_eq!(job.status, DONE, "{}", job.error);
+        }
+        let root = store.read().await.root.clone();
+        let index = fs::read_to_string(root.join("index.md")).unwrap();
+        assert!(index.contains("共 3 条已存档（库中 3 条）"), "{index}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn terminal_non_done_jobs_are_pruned_and_clear_finished() {
+        let (_store, queue) = setup("prune-terminal", vec![]).await;
+        for i in 0..KEEP_TERMINAL + 5 {
+            let id = format!("e{i}");
+            queue.set(Job {
+                post_id: id.clone(),
+                status: CANCELLED.into(),
+                ..Default::default()
+            });
+            queue.settle(&id, ERROR, "boom");
+        }
+        assert_eq!(lock(&queue.jobs).map.len(), KEEP_TERMINAL);
+        assert_eq!(queue.clear_finished(), KEEP_TERMINAL);
+        assert!(lock(&queue.jobs).map.is_empty());
     }
 }

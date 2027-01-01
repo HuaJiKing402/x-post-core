@@ -71,6 +71,10 @@ impl App {
         if let Some(w) = &warning {
             util::log(w);
         }
+        let removed = store.cleanup_temps(std::time::Duration::from_secs(7 * 24 * 3600));
+        if removed > 0 {
+            util::log(&format!("清理了 {removed} 个过期临时文件"));
+        }
         let client = build_client();
         let store = Arc::new(RwLock::new(store));
         let app = Arc::new(App {

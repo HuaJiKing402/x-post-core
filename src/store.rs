@@ -229,6 +229,56 @@ impl Store {
         self.invalidate(&self.post_dir(p));
     }
 
+    /// 清理孤儿临时文件：超过 `max_part_age` 的 `.part` / `.part.jpg`
+    /// （中断的下载与截帧，留近期用于续传）和超过 1 小时的 `.tmp-<pid>`
+    /// （原子写入被进程崩溃打断）。返回删除的文件数。
+    pub fn cleanup_temps(&self, max_part_age: Duration) -> usize {
+        fn walk(dir: &Path, depth: usize, max_part_age: Duration, out: &mut Vec<PathBuf>) {
+            if depth > 4 {
+                return;
+            }
+            let Ok(rd) = fs::read_dir(dir) else { return };
+            let now = SystemTime::now();
+            let tmp_max_age = Duration::from_secs(3600);
+            for e in rd.flatten() {
+                let Ok(md) = e.metadata() else { continue };
+                if md.is_dir() {
+                    if depth < 4 {
+                        walk(&e.path(), depth + 1, max_part_age, out);
+                    }
+                    continue;
+                }
+                if !md.is_file() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                let age = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .unwrap_or(Duration::ZERO);
+                let stale_part = (name.ends_with(".part") || name.ends_with(".part.jpg"))
+                    && age >= max_part_age;
+                let stale_tmp = name.contains(".tmp-") && age >= tmp_max_age;
+                if stale_part || stale_tmp {
+                    out.push(e.path());
+                }
+            }
+        }
+        let mut victims = Vec::new();
+        walk(&self.root, 0, max_part_age, &mut victims);
+        let mut removed = 0;
+        for path in victims {
+            if fs::remove_file(&path).is_ok() {
+                if let Some(dir) = path.parent() {
+                    self.invalidate(dir);
+                }
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     pub fn names(&self, p: &Post) -> Vec<String> {
         p.media
             .iter()
@@ -571,6 +621,36 @@ mod tests {
         assert!(index.contains("[[dave/status/5|a  b c]]"), "{index}");
         assert_eq!(index.matches('|').count(), 1, "只允许双链自带的那个竖线");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_temps_removes_stale_parts_and_tmps_only() {
+        let root = temp_root("cleanup");
+        let (s, _) = Store::open(root.clone());
+        let dir = s.post_dir(&post("1", "alice", 1));
+        fs::create_dir_all(&dir).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(10 * 24 * 3600);
+        let set_mtime = |name: &str, t: SystemTime| {
+            let p = dir.join(name);
+            fs::write(&p, b"x").unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        set_mtime("1_01.jpg.part", old);
+        set_mtime("1_01.part.jpg", old);
+        set_mtime("1_01.jpg.tmp-1234", old);
+        set_mtime("1_01.jpg.part", SystemTime::now()); // 覆盖上面那个旧文件为新鲜
+        fs::write(dir.join("1_01.jpg"), b"keep").unwrap();
+        assert_eq!(s.cleanup_temps(Duration::from_secs(7 * 24 * 3600)), 2);
+        assert!(dir.join("1_01.jpg.part").exists(), "近期的续传文件要保留");
+        assert!(!dir.join("1_01.part.jpg").exists());
+        assert!(!dir.join("1_01.jpg.tmp-1234").exists());
+        assert!(dir.join("1_01.jpg").exists());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
