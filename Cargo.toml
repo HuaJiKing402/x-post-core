@@ -1,6 +1,6 @@
 [package]
 name = "x-post-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "x-archive 纯业务核心库：帖子模型、索引存储、下载队列、缩略图、xarc 归档与统一展示判定"
 license = "MIT OR Apache-2.0"
